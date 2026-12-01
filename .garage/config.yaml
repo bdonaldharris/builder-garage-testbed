@@ -10,3 +10,8 @@ project:
       role: maintainer
     product_intent_acceptor:
       role: Workflow Owner
+  stacks:
+    - registry_issue: 1
+      state: active
+      registry_authorities:
+        - bdonaldharris
