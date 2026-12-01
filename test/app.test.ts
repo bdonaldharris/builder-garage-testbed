@@ -185,3 +185,63 @@ test("invalid list filters return a JSON client error", async () => {
     assert.ok((await response.json()).error, query);
   }
 });
+
+const csvHeader = "id,title,author,url,status,created_at\r\n";
+
+async function exportItems(query: string) {
+  const response = await fetch(baseUrl + "/items/export.csv" + query);
+  return { response, text: await response.text() };
+}
+
+function assertCsvResponse(response: Response) {
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("content-type"), "text/csv; charset=utf-8");
+  assert.equal(response.headers.get("content-disposition"), 'attachment; filename="reading-list.csv"');
+}
+
+test("CSV export of an empty list is the header row only", async () => {
+  const { response, text } = await exportItems("");
+  assertCsvResponse(response);
+  assert.equal(text, csvHeader);
+});
+
+test("CSV export lists items in id order with RFC 4180 escaping and empty nulls", async () => {
+  const plain = await (await writeItem("/items", "POST", { title: "Kindred", status: "reading" })).json();
+  const tricky = await (await writeItem("/items", "POST", {
+    title: 'Comma, "Quote"\nand\r\nbreaks',
+    author: "Le Guin, Ursula",
+    url: "https://example.com/a?b=1,2",
+  })).json();
+  const { response, text } = await exportItems("");
+  assertCsvResponse(response);
+  assert.equal(text, csvHeader +
+    `${plain.id},Kindred,,,reading,${plain.created_at}\r\n` +
+    `${tricky.id},"Comma, ""Quote""\nand\r\nbreaks","Le Guin, Ursula","https://example.com/a?b=1,2",unread,${tricky.created_at}\r\n`);
+  // Formula-like values are exported as stored.
+  const formula = await (await writeItem("/items", "POST", { title: "=1+1", author: "@handle" })).json();
+  assert.ok((await exportItems("")).text.endsWith(`${formula.id},=1+1,@handle,,unread,${formula.created_at}\r\n`));
+});
+
+test("CSV export applies the list filters and matches the list for the same query", async () => {
+  await seedFilterItems();
+  for (const query of ["?status=reading", "?q=butler", "?q=octavia&status=finished", "?q=" + encodeURIComponent("100%"),
+    "?q=no-such-text", "?sort=title"]) {
+    const listed = (await listItems(query)).body as { id: number; title: string }[];
+    const { response, text } = await exportItems(query);
+    assertCsvResponse(response);
+    const rows = text.split("\r\n").slice(1, -1);
+    assert.deepEqual(rows.map(row => Number(row.split(",")[0])), listed.map(item => item.id), query);
+    assert.ok(text.startsWith(csvHeader), query);
+    assert.ok(text.endsWith("\r\n"), query);
+  }
+});
+
+test("CSV export rejects invalid filters exactly like the list endpoint", async () => {
+  for (const query of ["?status=unknown", "?status=reading&status=unread", "?q=", "?q=%20", "?q=a&q=b"]) {
+    const exported = await fetch(baseUrl + "/items/export.csv" + query);
+    const listed = await fetch(baseUrl + "/items" + query);
+    assert.equal(exported.status, 400, query);
+    assert.match(exported.headers.get("content-type") ?? "", /^application\/json\b/, query);
+    assert.deepEqual(await exported.json(), await listed.json(), query);
+  }
+});

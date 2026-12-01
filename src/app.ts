@@ -21,6 +21,41 @@ function metadataError(body: Record<string, unknown>): string | undefined {
   }
 }
 
+type ItemFilter = { error: string } | { where: string; values: string[] };
+
+// The list and export endpoints share these filters, so they validate and match identically.
+function itemFilter(query: Record<string, unknown>): ItemFilter {
+  const { q, status } = query;
+  const conditions: string[] = [];
+  const values: string[] = [];
+  // A repeated parameter parses as an array, so only a single string is accepted.
+  if (status !== undefined) {
+    if (typeof status !== "string" || !statuses.includes(status)) {
+      return { error: "status must be a single value: unread, reading, or finished" };
+    }
+    conditions.push("status = ?");
+    values.push(status);
+  }
+  if (q !== undefined) {
+    if (typeof q !== "string" || !q.trim()) {
+      return { error: "q must be a single non-empty search string" };
+    }
+    // LIKE is case-insensitive for ASCII only. Escape its wildcards so they match literally.
+    const pattern = "%" + q.trim().replace(/[\\%_]/g, "\\$&") + "%";
+    conditions.push("(title LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\')");
+    values.push(pattern, pattern);
+  }
+  return { where: conditions.length ? ` WHERE ${conditions.join(" AND ")}` : "", values };
+}
+
+const csvColumns = ["id", "title", "author", "url", "status", "created_at"] as const;
+
+// RFC 4180: quote only when needed, doubling internal quotes. Null is an empty field.
+function csvField(value: unknown): string {
+  const text = value == null ? "" : String(value);
+  return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+}
+
 export function createApp(database: Database.Database) {
   const app = express();
   app.use(express.json());
@@ -79,30 +114,29 @@ export function createApp(database: Database.Database) {
   });
 
   app.get("/items", (request, response) => {
-    const { q, status } = request.query;
-    const conditions: string[] = [];
-    const values: string[] = [];
-    // A repeated parameter parses as an array, so only a single string is accepted.
-    if (status !== undefined) {
-      if (typeof status !== "string" || !statuses.includes(status)) {
-        response.status(400).json({ error: "status must be a single value: unread, reading, or finished" });
-        return;
-      }
-      conditions.push("status = ?");
-      values.push(status);
+    const filter = itemFilter(request.query);
+    if ("error" in filter) {
+      response.status(400).json({ error: filter.error });
+      return;
     }
-    if (q !== undefined) {
-      if (typeof q !== "string" || !q.trim()) {
-        response.status(400).json({ error: "q must be a single non-empty search string" });
-        return;
-      }
-      // LIKE is case-insensitive for ASCII only. Escape its wildcards so they match literally.
-      const pattern = "%" + q.trim().replace(/[\\%_]/g, "\\$&") + "%";
-      conditions.push("(title LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\')");
-      values.push(pattern, pattern);
+    response.json(database.prepare(`SELECT ${itemColumns} FROM reading_items${filter.where} ORDER BY id`)
+      .all(...filter.values));
+  });
+
+  app.get("/items/export.csv", (request, response) => {
+    const filter = itemFilter(request.query);
+    if ("error" in filter) {
+      response.status(400).json({ error: filter.error });
+      return;
     }
-    const where = conditions.length ? ` WHERE ${conditions.join(" AND ")}` : "";
-    response.json(database.prepare(`SELECT ${itemColumns} FROM reading_items${where} ORDER BY id`).all(...values));
+    const rows = database.prepare(`SELECT ${csvColumns.join(", ")} FROM reading_items${filter.where} ORDER BY id`)
+      .all(...filter.values) as Record<string, unknown>[];
+    const lines = [csvColumns.join(","), ...rows.map(row => csvColumns.map(column => csvField(row[column])).join(","))];
+    response.set({
+      "Content-Type": "text/csv; charset=utf-8",
+      "Content-Disposition": 'attachment; filename="reading-list.csv"',
+    });
+    response.send(lines.map(line => line + "\r\n").join(""));
   });
 
   const handleClientError: express.ErrorRequestHandler = (error, _request, response, next) => {

@@ -5,8 +5,8 @@ Builder Garage compatibility in a real consumer repository. It is not a
 Builder Garage development repository.
 
 The API stores reading-list items in SQLite and exposes health, create, update, and
-list endpoints, with status and text filters. A follow-up issue will add
-export as the last entry of a dependency-ordered E12 stack. Compatibility is not
+list endpoints, with status and text filters and a filtered CSV export. These
+changes were delivered as a dependency-ordered E12 stack. Compatibility is not
 claimed until those changes are exercised through real GitHub issues, pull
 requests, required checks, and protected branches.
 
@@ -38,6 +38,10 @@ By default, the API listens on `127.0.0.1:3000` and stores data in
   - `q` keeps items whose title or author contains the text, ignoring surrounding whitespace. Matching ignores case for ASCII letters only, so `butler` matches `Butler` but `émile` does not match `Émile`. `%`, `_`, and `\` match themselves.
   - Supplying both keeps items that match both, for example `GET /items?q=butler&status=reading`. No match returns `[]`.
   - An unsupported `status`, an empty or whitespace-only `q`, or a repeated `status` or `q` returns HTTP 400 with a JSON error. Other query parameters are ignored.
+- `GET /items/export.csv` downloads the same items as `GET /items` as CSV, accepting the same `status` and `q` parameters with the same matching, ordering, and HTTP 400 JSON errors. The response has `Content-Type: text/csv; charset=utf-8` and `Content-Disposition: attachment; filename="reading-list.csv"`.
+  - The header row is `id,title,author,url,status,created_at`. A missing author or URL is an empty field. An export with no matching items is the header row only.
+  - The file is UTF-8 without a byte-order mark. Every line, including the last, ends with CRLF. A field containing a comma, double quote, CR, or LF is wrapped in double quotes, and its double quotes are doubled.
+  - Values are exported exactly as stored. Fields that begin with `=`, `+`, `-`, or `@` are not altered, so a spreadsheet may treat them as formulas.
 - `PATCH /items/:id` accepts one or more of `author`, `url`, and `status` and returns the updated item. Omitted fields keep their previous values. Send `{"url":null}` to clear a URL or `{"author":null}` to clear an author. Titles cannot be edited through this endpoint.
 - Authors must be non-empty strings when supplied as text. URLs must be absolute HTTP(S) URLs. Status is one of `unread`, `reading`, and `finished`. Title-only creates and existing rows default to `unread` with null metadata.
 - Invalid input returns HTTP 400 with a JSON error. Updating a valid ID with no matching row returns HTTP 404.
