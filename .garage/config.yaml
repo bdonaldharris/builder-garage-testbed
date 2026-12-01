@@ -1,0 +1,12 @@
+schema_version: 2
+project:
+  integration_branch: staging
+  discovery:
+    mode: implementer-judgment
+  authorities:
+    workflow_owner:
+      role: lead maintainer
+    change_acceptor:
+      role: maintainer
+    product_intent_acceptor:
+      role: Workflow Owner

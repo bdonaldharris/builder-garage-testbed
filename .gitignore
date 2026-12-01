@@ -1,0 +1,5 @@
+node_modules/
+dist/
+reading-list.sqlite
+coverage/
+.DS_Store
