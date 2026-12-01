@@ -3,6 +3,7 @@ import type Database from "better-sqlite3";
 
 const itemColumns = "id, title, created_at, author, url, status";
 const editableFields = new Set(["author", "url", "status"]);
+const statuses = ["unread", "reading", "finished"];
 
 function metadataError(body: Record<string, unknown>): string | undefined {
   const { author, url, status } = body;
@@ -15,7 +16,7 @@ function metadataError(body: Record<string, unknown>): string | undefined {
       return "url must be an absolute HTTP(S) URL or null";
     }
   }
-  if (status !== undefined && !["unread", "reading", "finished"].some(value => value === status)) {
+  if (status !== undefined && !statuses.some(value => value === status)) {
     return "status must be unread, reading, or finished";
   }
 }
@@ -77,8 +78,31 @@ export function createApp(database: Database.Database) {
     response.json(item);
   });
 
-  app.get("/items", (_request, response) => {
-    response.json(database.prepare(`SELECT ${itemColumns} FROM reading_items ORDER BY id`).all());
+  app.get("/items", (request, response) => {
+    const { q, status } = request.query;
+    const conditions: string[] = [];
+    const values: string[] = [];
+    // A repeated parameter parses as an array, so only a single string is accepted.
+    if (status !== undefined) {
+      if (typeof status !== "string" || !statuses.includes(status)) {
+        response.status(400).json({ error: "status must be a single value: unread, reading, or finished" });
+        return;
+      }
+      conditions.push("status = ?");
+      values.push(status);
+    }
+    if (q !== undefined) {
+      if (typeof q !== "string" || !q.trim()) {
+        response.status(400).json({ error: "q must be a single non-empty search string" });
+        return;
+      }
+      // LIKE is case-insensitive for ASCII only. Escape its wildcards so they match literally.
+      const pattern = "%" + q.trim().replace(/[\\%_]/g, "\\$&") + "%";
+      conditions.push("(title LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\')");
+      values.push(pattern, pattern);
+    }
+    const where = conditions.length ? ` WHERE ${conditions.join(" AND ")}` : "";
+    response.json(database.prepare(`SELECT ${itemColumns} FROM reading_items${where} ORDER BY id`).all(...values));
   });
 
   const handleClientError: express.ErrorRequestHandler = (error, _request, response, next) => {
