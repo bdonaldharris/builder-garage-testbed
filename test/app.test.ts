@@ -127,3 +127,61 @@ test("PATCH identifier errors have a JSON response across routing and lookup", a
     assert.deepEqual(await response.json(), { error }, id);
   }
 });
+
+async function listItems(query: string) {
+  const response = await fetch(baseUrl + "/items" + query);
+  return { status: response.status, body: await response.json() };
+}
+
+async function seedFilterItems() {
+  const items = [];
+  for (const body of [
+    { title: "Kindred", author: "Octavia Butler", status: "reading" },
+    { title: "Parable of the Sower", author: "Octavia E. BUTLER", status: "finished" },
+    { title: "The Dispossessed", author: "Ursula K. Le Guin", status: "reading" },
+    { title: "100% Coverage_Notes", status: "unread" },
+    { title: "Émile", author: "Jean-Jacques Rousseau", status: "unread" },
+  ]) {
+    items.push(await (await writeItem("/items", "POST", body)).json());
+  }
+  return items;
+}
+
+test("list filters by status and by case-insensitive text over title and author", async () => {
+  const [kindred, parable, dispossessed, coverage, emile] = await seedFilterItems();
+  assert.deepEqual(await listItems("?status=reading"), { status: 200, body: [kindred, dispossessed] });
+  assert.deepEqual(await listItems("?status=unread"), { status: 200, body: [coverage, emile] });
+  assert.deepEqual(await listItems("?q=butler"), { status: 200, body: [kindred, parable] });
+  assert.deepEqual(await listItems("?q=DISPOSSESSED"), { status: 200, body: [dispossessed] });
+  assert.deepEqual(await listItems("?q=%20sower%20"), { status: 200, body: [parable] });
+  // Wildcards match literally; items without an author still match on title.
+  assert.deepEqual(await listItems("?q=" + encodeURIComponent("100%")), { status: 200, body: [coverage] });
+  assert.deepEqual(await listItems("?q=e_n"), { status: 200, body: [coverage] });
+  assert.deepEqual(await listItems("?q=" + encodeURIComponent("%")), { status: 200, body: [coverage] });
+  assert.deepEqual(await listItems("?q=" + encodeURIComponent("\\")), { status: 200, body: [] });
+  // Case-insensitivity is ASCII only.
+  assert.deepEqual(await listItems("?q=" + encodeURIComponent("Émile")), { status: 200, body: [emile] });
+  assert.deepEqual(await listItems("?q=" + encodeURIComponent("émile")), { status: 200, body: [] });
+});
+
+test("list filters combine in id order, and unfiltered or unknown-parameter lists are unchanged", async () => {
+  const items = await seedFilterItems();
+  const [kindred, parable] = items;
+  assert.deepEqual(await listItems("?q=octavia&status=reading"), { status: 200, body: [kindred] });
+  assert.deepEqual(await listItems("?status=finished&q=OCTAVIA"), { status: 200, body: [parable] });
+  assert.deepEqual(await listItems("?q=octavia&status=unread"), { status: 200, body: [] });
+  assert.deepEqual(await listItems("?q=no-such-text"), { status: 200, body: [] });
+  assert.deepEqual(await listItems(""), { status: 200, body: items });
+  assert.deepEqual(await listItems("?sort=title&page=2"), { status: 200, body: items });
+});
+
+test("invalid list filters return a JSON client error", async () => {
+  await seedFilterItems();
+  for (const query of ["?status=unknown", "?status=", "?status=Reading", "?status=reading&status=unread",
+    "?q=", "?q=%20%20", "?q=a&q=b", "?q=a&status=bad", "?status=reading&q="]) {
+    const response = await fetch(baseUrl + "/items" + query);
+    assert.equal(response.status, 400, query);
+    assert.match(response.headers.get("content-type") ?? "", /^application\/json\b/, query);
+    assert.ok((await response.json()).error, query);
+  }
+});

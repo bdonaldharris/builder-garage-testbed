@@ -5,8 +5,8 @@ Builder Garage compatibility in a real consumer repository. It is not a
 Builder Garage development repository.
 
 The API stores reading-list items in SQLite and exposes health, create, update, and
-list endpoints. Follow-up issues will add
-filtering and export as a dependency-ordered E12 stack. Compatibility is not
+list endpoints, with status and text filters. A follow-up issue will add
+export as the last entry of a dependency-ordered E12 stack. Compatibility is not
 claimed until those changes are exercised through real GitHub issues, pull
 requests, required checks, and protected branches.
 
@@ -33,7 +33,11 @@ By default, the API listens on `127.0.0.1:3000` and stores data in
 
 - `GET /health` returns `{"status":"ok"}`.
 - `POST /items` accepts a required non-empty `title` and optional `author`, `url`, and `status`. For example, `{"title":"Kindred","author":"Octavia Butler","status":"reading"}` returns the created item with HTTP 201.
-- `GET /items` returns items in ID order, including their IDs, titles, creation times, and metadata.
+- `GET /items` returns items in ID order, including their IDs, titles, creation times, and metadata. Optional query parameters narrow the list, and the order stays by ID:
+  - `status` keeps items with that one status: `unread`, `reading`, or `finished`.
+  - `q` keeps items whose title or author contains the text, ignoring surrounding whitespace. Matching ignores case for ASCII letters only, so `butler` matches `Butler` but `émile` does not match `Émile`. `%`, `_`, and `\` match themselves.
+  - Supplying both keeps items that match both, for example `GET /items?q=butler&status=reading`. No match returns `[]`.
+  - An unsupported `status`, an empty or whitespace-only `q`, or a repeated `status` or `q` returns HTTP 400 with a JSON error. Other query parameters are ignored.
 - `PATCH /items/:id` accepts one or more of `author`, `url`, and `status` and returns the updated item. Omitted fields keep their previous values. Send `{"url":null}` to clear a URL or `{"author":null}` to clear an author. Titles cannot be edited through this endpoint.
 - Authors must be non-empty strings when supplied as text. URLs must be absolute HTTP(S) URLs. Status is one of `unread`, `reading`, and `finished`. Title-only creates and existing rows default to `unread` with null metadata.
 - Invalid input returns HTTP 400 with a JSON error. Updating a valid ID with no matching row returns HTTP 404.
