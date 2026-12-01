@@ -37,6 +37,6 @@ By default, the API listens on `127.0.0.1:3000` and stores data in
 
 ## Builder Garage
 
-The project configuration is `.garage/config.yaml`. Stacked pull requests are
-optional and remain disabled until a reviewed configuration change activates
-an E12 registry on `staging`.
+The project configuration is `.garage/config.yaml`. This testbed uses the
+three-entry E12 stack recorded on issue #1. The stack is trusted only after
+its configuration is reviewed and merged to `staging`.
