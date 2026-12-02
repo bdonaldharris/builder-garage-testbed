@@ -3,8 +3,37 @@ import express from "express";
 import type Database from "better-sqlite3";
 
 const itemColumns = "id, title, created_at, author, url, status";
-const editableFields = new Set(["author", "url", "status"]);
+const editableFields = new Set(["author", "url", "status", "tags"]);
 const statuses = ["unread", "reading", "finished"];
+
+const maxTags = 10;
+const tagPattern = /^[a-z0-9-]{1,30}$/;
+
+// A tag is trimmed and lowercased, then must be 1-30 characters of a-z, 0-9, and "-".
+function normalizeTag(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const tag = value.trim().toLowerCase();
+  return tagPattern.test(tag) ? tag : undefined;
+}
+
+// Normalizes a full tag set: duplicates after normalization collapse, and the result is sorted.
+function normalizeTags(value: unknown): { error: string } | { tags: string[] } {
+  if (!Array.isArray(value)) {
+    return { error: "tags must be an array of tags" };
+  }
+  const tags = new Set<string>();
+  for (const entry of value) {
+    const tag = normalizeTag(entry);
+    if (tag === undefined) {
+      return { error: "each tag must be 1 to 30 characters of a-z, 0-9, or -, after trimming and lowercasing" };
+    }
+    tags.add(tag);
+  }
+  if (tags.size > maxTags) {
+    return { error: `an item has at most ${maxTags} tags` };
+  }
+  return { tags: [...tags].sort() };
+}
 
 function metadataError(body: Record<string, unknown>): string | undefined {
   const { author, url, status } = body;
@@ -19,6 +48,10 @@ function metadataError(body: Record<string, unknown>): string | undefined {
   }
   if (status !== undefined && !statuses.some(value => value === status)) {
     return "status must be unread, reading, or finished";
+  }
+  if (body.tags !== undefined) {
+    const tags = normalizeTags(body.tags);
+    if ("error" in tags) return tags.error;
   }
 }
 
@@ -70,7 +103,7 @@ function itemOrder(sort: unknown, order: unknown): { error: string } | { keys: S
 // The list and export endpoints share these filters and this order, so they validate,
 // match, and sort identically.
 function itemFilter(query: Record<string, unknown>): ItemFilter {
-  const { q, status } = query;
+  const { q, status, tag } = query;
   const conditions: string[] = [];
   const values: string[] = [];
   // A repeated parameter parses as an array, so only a single string is accepted.
@@ -90,6 +123,17 @@ function itemFilter(query: Record<string, unknown>): ItemFilter {
     conditions.push("(title LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\')");
     values.push(pattern, pattern);
   }
+  let tagValue: string | null = null;
+  if (tag !== undefined) {
+    const normalized = normalizeTag(tag);
+    if (normalized === undefined) {
+      return { error: "tag must be a single tag of 1 to 30 characters of a-z, 0-9, or -" };
+    }
+    tagValue = normalized;
+    // EXISTS never duplicates an item, whatever its other tags, and leaves the order alone.
+    conditions.push("EXISTS (SELECT 1 FROM item_tags WHERE item_tags.item_id = reading_items.id AND item_tags.tag = ?)");
+    values.push(normalized);
+  }
   const order = itemOrder(query.sort, query.order);
   if ("error" in order) {
     return order;
@@ -105,6 +149,7 @@ function itemFilter(query: Record<string, unknown>): ItemFilter {
       order: order.order,
       status: typeof status === "string" ? status : null,
       q: typeof q === "string" ? q.trim() : null,
+      tag: tagValue,
     },
   };
 }
@@ -170,11 +215,11 @@ function afterPosition(keys: SortKey[], position: Cursor["position"]) {
 }
 
 function sameBinding(a: Record<string, unknown>, b: Record<string, unknown>) {
-  const names = ["sort", "order", "status", "q"];
+  const names = ["sort", "order", "status", "q", "tag"];
   return Object.keys(a).length === names.length && names.every(name => Object.hasOwn(a, name) && a[name] === b[name]);
 }
 
-const csvColumns = ["id", "title", "author", "url", "status", "created_at"] as const;
+const csvColumns = ["id", "title", "author", "url", "status", "created_at", "tags"] as const;
 
 // RFC 4180: quote only when needed, doubling internal quotes. Null is an empty field.
 function csvField(value: unknown): string {
@@ -193,6 +238,27 @@ export function createApp(database: Database.Database, options: AppOptions = {})
   const app = express();
   app.use(express.json());
 
+  const replaceTags = (id: number, tags: string[]) => {
+    database.prepare("DELETE FROM item_tags WHERE item_id = ?").run(id);
+    const insert = database.prepare("INSERT INTO item_tags (item_id, tag) VALUES (?, ?)");
+    for (const tag of tags) insert.run(id, tag);
+  };
+
+  // Adds each item's sorted tags with one query for the whole response.
+  const withTags = <T extends Record<string, unknown>>(rows: T[]): (T & { tags: string[] })[] => {
+    const tagsById = new Map<number, string[]>();
+    const ids = rows.map(row => row.id as number);
+    if (ids.length) {
+      const tagRows = database.prepare(
+        "SELECT item_id, tag FROM item_tags WHERE item_id IN (SELECT value FROM json_each(?)) ORDER BY tag",
+      ).all(JSON.stringify(ids)) as { item_id: number; tag: string }[];
+      for (const { item_id, tag } of tagRows) {
+        tagsById.set(item_id, [...(tagsById.get(item_id) ?? []), tag]);
+      }
+    }
+    return rows.map(row => ({ ...row, tags: tagsById.get(row.id as number) ?? [] }));
+  };
+
   app.get("/health", (_request, response) => {
     response.json({ status: "ok" });
   });
@@ -209,11 +275,16 @@ export function createApp(database: Database.Database, options: AppOptions = {})
       return;
     }
     const { author, url, status } = request.body;
-    const item = database.prepare(`
-      INSERT INTO reading_items (title, author, url, status) VALUES (?, ?, ?, ?)
-      RETURNING ${itemColumns}
-    `).get(title.trim(), author?.trim() ?? null, url ?? null, status ?? "unread");
-    response.status(201).json(item);
+    const tags = request.body.tags === undefined ? [] : (normalizeTags(request.body.tags) as { tags: string[] }).tags;
+    const item = database.transaction(() => {
+      const created = database.prepare(`
+        INSERT INTO reading_items (title, author, url, status) VALUES (?, ?, ?, ?)
+        RETURNING ${itemColumns}
+      `).get(title.trim(), author?.trim() ?? null, url ?? null, status ?? "unread") as Record<string, unknown>;
+      replaceTags(created.id as number, tags);
+      return created;
+    })();
+    response.status(201).json(withTags([item])[0]);
   });
 
   app.patch("/items/:id", (request, response) => {
@@ -225,7 +296,7 @@ export function createApp(database: Database.Database, options: AppOptions = {})
     const body = request.body;
     const fields = body && typeof body === "object" && !Array.isArray(body) ? Object.keys(body) : [];
     if (!fields.length || fields.some(field => !editableFields.has(field))) {
-      response.status(400).json({ error: "provide only author, url or status, with at least one field" });
+      response.status(400).json({ error: "provide only author, url, status or tags, with at least one field" });
       return;
     }
     const error = metadataError(body);
@@ -234,16 +305,23 @@ export function createApp(database: Database.Database, options: AppOptions = {})
       return;
     }
     // Only the allowlisted column names enter SQL. Bind all client values.
-    const assignments = fields.map(field => field + " = ?").join(", ");
-    const values = fields.map(field => field === "author" ? body.author?.trim() ?? null : body[field]);
-    const item = database.prepare(`
-      UPDATE reading_items SET ${assignments} WHERE id = ? RETURNING ${itemColumns}
-    `).get(...values, id);
+    const columns = fields.filter(field => field !== "tags");
+    const assignments = columns.map(field => field + " = ?").join(", ");
+    const values = columns.map(field => field === "author" ? body.author?.trim() ?? null : body[field]);
+    const item = database.transaction(() => {
+      const updated = (columns.length
+        ? database.prepare(`UPDATE reading_items SET ${assignments} WHERE id = ? RETURNING ${itemColumns}`).get(...values, id)
+        : database.prepare(`SELECT ${itemColumns} FROM reading_items WHERE id = ?`).get(id)) as Record<string, unknown> | undefined;
+      if (updated && body.tags !== undefined) {
+        replaceTags(id, (normalizeTags(body.tags) as { tags: string[] }).tags);
+      }
+      return updated;
+    })();
     if (!item) {
       response.status(404).json({ error: "item not found" });
       return;
     }
-    response.json(item);
+    response.json(withTags([item])[0]);
   });
 
   app.get("/items", (request, response) => {
@@ -254,8 +332,8 @@ export function createApp(database: Database.Database, options: AppOptions = {})
     }
     const { limit, cursor } = request.query;
     if (limit === undefined && cursor === undefined) {
-      response.json(database.prepare(`SELECT ${itemColumns} FROM reading_items${filter.where} ORDER BY ${filter.orderBy}`)
-        .all(...filter.values));
+      response.json(withTags(database.prepare(`SELECT ${itemColumns} FROM reading_items${filter.where} ORDER BY ${filter.orderBy}`)
+        .all(...filter.values) as Record<string, unknown>[]));
       return;
     }
     let pageSize = defaultPageSize;
@@ -299,7 +377,7 @@ export function createApp(database: Database.Database, options: AppOptions = {})
       params.set("cursor", next);
       response.set({ "Link": `</items?${params}>; rel="next"`, "X-Next-Cursor": next });
     }
-    response.json(page);
+    response.json(withTags(page));
   });
 
   app.get("/items/export.csv", (request, response) => {
@@ -308,9 +386,10 @@ export function createApp(database: Database.Database, options: AppOptions = {})
       response.status(400).json({ error: filter.error });
       return;
     }
-    const rows = database.prepare(`SELECT ${csvColumns.join(", ")} FROM reading_items${filter.where} ORDER BY ${filter.orderBy}`)
-      .all(...filter.values) as Record<string, unknown>[];
-    const lines = [csvColumns.join(","), ...rows.map(row => csvColumns.map(column => csvField(row[column])).join(","))];
+    const rows = withTags(database.prepare(`SELECT ${itemColumns} FROM reading_items${filter.where} ORDER BY ${filter.orderBy}`)
+      .all(...filter.values) as Record<string, unknown>[]);
+    const lines = [csvColumns.join(","), ...rows.map(row => csvColumns.map(column =>
+      csvField(column === "tags" ? row.tags.join(";") : row[column])).join(","))];
     response.set({
       "Content-Type": "text/csv; charset=utf-8",
       "Content-Disposition": 'attachment; filename="reading-list.csv"',
