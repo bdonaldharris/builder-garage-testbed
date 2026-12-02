@@ -15,3 +15,7 @@ project:
       state: active
       registry_authorities:
         - bdonaldharris
+    - registry_issue: 12
+      state: active
+      registry_authorities:
+        - bdonaldharris
