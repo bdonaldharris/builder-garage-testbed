@@ -1,3 +1,4 @@
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import express from "express";
 import type Database from "better-sqlite3";
 
@@ -21,21 +22,36 @@ function metadataError(body: Record<string, unknown>): string | undefined {
   }
 }
 
-type ItemFilter = { error: string } | { where: string; values: string[]; orderBy: string };
+// One component of the total order: a fixed SQL expression over a column (or a bound value),
+// and its direction. Only these fixed expressions enter SQL.
+type SortKey = { column: string; expr: (operand: string) => string; direction: "ASC" | "DESC" };
 
-// Each sort field's SQL key. Only these fixed expressions enter SQL; ties fall back to id.
-// Text compares ASCII case-insensitively, missing authors always sort last, and
-// status follows the reading workflow rather than the alphabet.
-const sortKeys: Record<string, (direction: string) => string> = {
-  title: direction => `title COLLATE NOCASE ${direction}`,
-  author: direction => `author IS NULL, author COLLATE NOCASE ${direction}`,
-  status: direction => `CASE status WHEN 'unread' THEN 0 WHEN 'reading' THEN 1 ELSE 2 END ${direction}`,
-  created_at: direction => `created_at ${direction}`,
+type ItemFilter =
+  | { error: string }
+  | { where: string; values: string[]; orderBy: string; keys: SortKey[]; binding: Record<string, string | null> };
+
+// Each sort field's keys before the id tie-break. Text compares ASCII case-insensitively,
+// missing authors always sort last, and status follows the reading workflow rather than
+// the alphabet.
+const sortKeys: Record<string, (direction: "ASC" | "DESC") => SortKey[]> = {
+  title: direction => [{ column: "title", expr: x => `${x} COLLATE NOCASE`, direction }],
+  author: direction => [
+    { column: "author", expr: x => `(${x} IS NULL)`, direction: "ASC" },
+    { column: "author", expr: x => `${x} COLLATE NOCASE`, direction },
+  ],
+  status: direction => [{
+    column: "status",
+    expr: x => `CASE ${x} WHEN 'unread' THEN 0 WHEN 'reading' THEN 1 ELSE 2 END`,
+    direction,
+  }],
+  created_at: direction => [{ column: "created_at", expr: x => x, direction }],
 };
 
-function itemOrder(sort: unknown, order: unknown): { error: string } | { orderBy: string } {
+function itemOrder(sort: unknown, order: unknown): { error: string } | { keys: SortKey[]; sort: string | null; order: string | null } {
   if (sort === undefined) {
-    return order === undefined ? { orderBy: "id" } : { error: "order is only valid with sort" };
+    return order === undefined
+      ? { keys: [{ column: "id", expr: x => x, direction: "ASC" }], sort: null, order: null }
+      : { error: "order is only valid with sort" };
   }
   if (typeof sort !== "string" || !Object.hasOwn(sortKeys, sort)) {
     return { error: "sort must be a single value: title, author, status, or created_at" };
@@ -44,7 +60,11 @@ function itemOrder(sort: unknown, order: unknown): { error: string } | { orderBy
     return { error: "order must be a single value: asc or desc" };
   }
   const direction = order === "desc" ? "DESC" : "ASC";
-  return { orderBy: `${sortKeys[sort](direction)}, id ${direction}` };
+  return {
+    keys: [...sortKeys[sort](direction), { column: "id", expr: x => x, direction }],
+    sort,
+    order: direction.toLowerCase(),
+  };
 }
 
 // The list and export endpoints share these filters and this order, so they validate,
@@ -74,7 +94,84 @@ function itemFilter(query: Record<string, unknown>): ItemFilter {
   if ("error" in order) {
     return order;
   }
-  return { where: conditions.length ? ` WHERE ${conditions.join(" AND ")}` : "", values, orderBy: order.orderBy };
+  return {
+    where: conditions.length ? ` WHERE ${conditions.join(" AND ")}` : "",
+    values,
+    orderBy: order.keys.map(key => `${key.expr(key.column)} ${key.direction}`).join(", "),
+    keys: order.keys,
+    // What a pagination cursor is bound to: a cursor is valid only for the same sort and filters.
+    binding: {
+      sort: order.sort,
+      order: order.order,
+      status: typeof status === "string" ? status : null,
+      q: typeof q === "string" ? q.trim() : null,
+    },
+  };
+}
+
+const defaultPageSize = 20;
+const maxPageSize = 100;
+
+type Cursor = { binding: Record<string, string | null>; position: Record<string, string | number | null> };
+
+// A cursor is base64url(JSON) and an HMAC-SHA256 tag over it, so any edit is detected.
+function encodeCursor(secret: Buffer, cursor: Cursor): string {
+  const payload = Buffer.from(JSON.stringify({ v: 1, ...cursor })).toString("base64url");
+  return `${payload}.${createHmac("sha256", secret).update(payload).digest("base64url")}`;
+}
+
+function decodeCursor(secret: Buffer, text: string): Cursor | undefined {
+  const [payload, tag, extra] = text.split(".");
+  if (!payload || !tag || extra !== undefined) {
+    return undefined;
+  }
+  const expected = createHmac("sha256", secret).update(payload).digest();
+  const given = Buffer.from(tag, "base64url");
+  if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
+    return undefined;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+  } catch {
+    return undefined;
+  }
+  const cursor = parsed as { v?: unknown; binding?: unknown; position?: unknown };
+  if (cursor?.v !== 1 || typeof cursor.binding !== "object" || cursor.binding === null ||
+      typeof cursor.position !== "object" || cursor.position === null) {
+    return undefined;
+  }
+  return cursor as Cursor;
+}
+
+// Whether a cursor's position holds a value of the right type for every key of the order.
+function positionFits(keys: SortKey[], position: Record<string, unknown>) {
+  return keys.every(key => {
+    const value = position[key.column];
+    return key.column === "id" ? Number.isSafeInteger(value) : value === null || typeof value === "string";
+  });
+}
+
+// Rows strictly after position in the total order: the earlier keys equal, then one key past.
+function afterPosition(keys: SortKey[], position: Cursor["position"]) {
+  const terms: string[] = [];
+  const values: (string | number | null)[] = [];
+  keys.forEach((key, index) => {
+    const parts: string[] = [];
+    for (const earlier of keys.slice(0, index)) {
+      parts.push(`${earlier.expr(earlier.column)} IS ${earlier.expr("?")}`);
+      values.push(position[earlier.column]);
+    }
+    parts.push(`${key.expr(key.column)} ${key.direction === "ASC" ? ">" : "<"} ${key.expr("?")}`);
+    values.push(position[key.column]);
+    terms.push(`(${parts.join(" AND ")})`);
+  });
+  return { condition: `(${terms.join(" OR ")})`, values };
+}
+
+function sameBinding(a: Record<string, unknown>, b: Record<string, unknown>) {
+  const names = ["sort", "order", "status", "q"];
+  return Object.keys(a).length === names.length && names.every(name => Object.hasOwn(a, name) && a[name] === b[name]);
 }
 
 const csvColumns = ["id", "title", "author", "url", "status", "created_at"] as const;
@@ -85,7 +182,14 @@ function csvField(value: unknown): string {
   return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
 }
 
-export function createApp(database: Database.Database) {
+export type AppOptions = {
+  // Signs pagination cursors. Without one, a random per-process secret is used, so
+  // cursors do not survive a restart.
+  cursorSecret?: string;
+};
+
+export function createApp(database: Database.Database, options: AppOptions = {}) {
+  const cursorSecret = options.cursorSecret ? Buffer.from(options.cursorSecret, "utf8") : randomBytes(32);
   const app = express();
   app.use(express.json());
 
@@ -148,8 +252,54 @@ export function createApp(database: Database.Database) {
       response.status(400).json({ error: filter.error });
       return;
     }
-    response.json(database.prepare(`SELECT ${itemColumns} FROM reading_items${filter.where} ORDER BY ${filter.orderBy}`)
-      .all(...filter.values));
+    const { limit, cursor } = request.query;
+    if (limit === undefined && cursor === undefined) {
+      response.json(database.prepare(`SELECT ${itemColumns} FROM reading_items${filter.where} ORDER BY ${filter.orderBy}`)
+        .all(...filter.values));
+      return;
+    }
+    let pageSize = defaultPageSize;
+    if (limit !== undefined) {
+      if (typeof limit !== "string" || !/^\d+$/.test(limit) || Number(limit) < 1 || Number(limit) > maxPageSize) {
+        response.status(400).json({ error: `limit must be a single integer from 1 to ${maxPageSize}` });
+        return;
+      }
+      pageSize = Number(limit);
+    }
+    const conditions = filter.where ? [filter.where.slice(" WHERE ".length)] : [];
+    const values: (string | number | null)[] = [...filter.values];
+    if (cursor !== undefined) {
+      const decoded = typeof cursor === "string" ? decodeCursor(cursorSecret, cursor) : undefined;
+      if (!decoded) {
+        response.status(400).json({ error: "cursor is not a valid cursor from this API" });
+        return;
+      }
+      if (!sameBinding(decoded.binding, filter.binding)) {
+        response.status(400).json({ error: "cursor was issued for a different sort or filter" });
+        return;
+      }
+      if (!positionFits(filter.keys, decoded.position)) {
+        response.status(400).json({ error: "cursor is not a valid cursor from this API" });
+        return;
+      }
+      const after = afterPosition(filter.keys, decoded.position);
+      conditions.push(after.condition);
+      values.push(...after.values);
+    }
+    const where = conditions.length ? ` WHERE ${conditions.join(" AND ")}` : "";
+    // One extra row shows whether another page follows.
+    const rows = database.prepare(`SELECT ${itemColumns} FROM reading_items${where} ORDER BY ${filter.orderBy} LIMIT ?`)
+      .all(...values, pageSize + 1) as Record<string, string | number | null>[];
+    const page = rows.slice(0, pageSize);
+    if (rows.length > pageSize) {
+      const last = page[page.length - 1];
+      const position = Object.fromEntries(filter.keys.map(key => [key.column, last[key.column]]));
+      const next = encodeCursor(cursorSecret, { binding: filter.binding, position });
+      const params = new URLSearchParams(request.originalUrl.split("?")[1] ?? "");
+      params.set("cursor", next);
+      response.set({ "Link": `</items?${params}>; rel="next"`, "X-Next-Cursor": next });
+    }
+    response.json(page);
   });
 
   app.get("/items/export.csv", (request, response) => {

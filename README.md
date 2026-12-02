@@ -29,6 +29,8 @@ npm start
 By default, the API listens on `127.0.0.1:3000` and stores data in
 `reading-list.sqlite`. Set `PORT` or `DB_PATH` to override those defaults.
 
+Set `CURSOR_SECRET` to keep pagination cursors valid across restarts and server instances. Without it, the server generates a random secret at startup, logs a warning, and cursors issued before a restart are rejected.
+
 ## API
 
 - `GET /health` returns `{"status":"ok"}`.
@@ -39,6 +41,8 @@ By default, the API listens on `127.0.0.1:3000` and stores data in
   - Supplying both keeps items that match both, for example `GET /items?q=butler&status=reading`. No match returns `[]`.
   - `sort` orders the results by `title`, `author`, `status`, or `created_at`, and `order` is `asc` (the default) or `desc`. Equal values fall back to ID in the same direction. Titles and authors compare ignoring case for ASCII letters only. Items with no author come last in both directions, and `status` sorts in reading order: `unread`, `reading`, `finished`. Without `sort`, results stay in ID order.
   - An unsupported `status`, an empty or whitespace-only `q`, an unsupported `sort` or `order`, `order` without `sort`, or a repeated `status`, `q`, `sort`, or `order` returns HTTP 400 with a JSON error. Other query parameters are ignored.
+  - `limit`, an integer from 1 to 100, returns one page of results in the current order. When more items follow, the response adds a `Link: </items?…&cursor=…>; rel="next"` header and an `X-Next-Cursor` header; the body stays a JSON array. Pass the cursor as `cursor` to fetch the next page, with the same `sort`, `order`, `status`, and `q`. A request with only `cursor` uses a page size of 20. Paging positions after the last item rather than at an offset, so items added between requests are neither skipped nor repeated.
+  - Cursors are signed. A cursor that was edited, comes from another server secret, or is reused with a different sort or filter returns HTTP 400 with a JSON error, as does a `limit` outside 1 to 100 or a repeated `limit` or `cursor`. Without `limit` or `cursor`, the full list is returned as before.
 - `GET /items/export.csv` downloads the same items as `GET /items` as CSV, accepting the same `status`, `q`, `sort`, and `order` parameters with the same matching, ordering, and HTTP 400 JSON errors. The response has `Content-Type: text/csv; charset=utf-8` and `Content-Disposition: attachment; filename="reading-list.csv"`.
   - The header row is `id,title,author,url,status,created_at`. A missing author or URL is an empty field. An export with no matching items is the header row only.
   - The file is UTF-8 without a byte-order mark. Every line, including the last, ends with CRLF. A field containing a comma, double quote, CR, or LF is wrapped in double quotes, and its double quotes are doubled.

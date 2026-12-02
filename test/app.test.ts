@@ -310,3 +310,136 @@ test("invalid sorting returns a JSON client error from the list and the export",
     }
   }
 });
+
+// Follows X-Next-Cursor from the first page to the last, checking each page's headers.
+async function traverse(query: string, limit: number) {
+  const seen: number[] = [];
+  let next: string | null = `?${query}${query ? "&" : ""}limit=${limit}`;
+  let pages = 0;
+  while (next !== null) {
+    const response: Response = await fetch(baseUrl + "/items" + next);
+    assert.equal(response.status, 200, next);
+    const page = await response.json();
+    assert.ok(page.length <= limit, next);
+    seen.push(...ids(page));
+    const cursor = response.headers.get("x-next-cursor");
+    const link = response.headers.get("link");
+    if (cursor === null) {
+      assert.equal(link, null, next);
+      next = null;
+    } else {
+      assert.equal(page.length, limit, next);
+      const params: URLSearchParams = new URLSearchParams(next.slice(1));
+      params.set("cursor", cursor);
+      assert.equal(link, `</items?${params}>; rel="next"`, next);
+      next = "?" + params;
+    }
+    pages += 1;
+  }
+  return { seen, pages };
+}
+
+test("pagination visits every item once in each sort order, with Link and X-Next-Cursor", async () => {
+  await seedSortItems();
+  await seedFilterItems();
+  for (const query of ["", "sort=title", "sort=title&order=desc", "sort=author", "sort=author&order=desc",
+    "sort=status", "sort=status&order=desc", "sort=created_at", "sort=created_at&order=desc",
+    "status=reading&sort=title", "q=o&sort=author&order=desc"]) {
+    const expected = ids((await listItems(query ? "?" + query : "")).body);
+    for (const limit of [1, 2, 3, 100]) {
+      const { seen, pages } = await traverse(query, limit);
+      assert.deepEqual(seen, expected, `${query} limit=${limit}`);
+      assert.equal(pages, Math.max(1, Math.ceil(expected.length / limit)), `${query} limit=${limit}`);
+    }
+  }
+});
+
+test("pagination neither skips nor repeats items inserted between pages", async () => {
+  await seedSortItems();
+  const first = await fetch(baseUrl + "/items?sort=title&limit=2");
+  const firstPage = ids(await first.json());
+  const cursor = first.headers.get("x-next-cursor");
+  assert.ok(cursor);
+  // One item sorts before the cursor's position and one after it.
+  await writeItem("/items", "POST", { title: "Aardvark" });
+  const late = await (await writeItem("/items", "POST", { title: "zebra" })).json();
+  const rest: number[] = [];
+  let next: string | null = cursor;
+  while (next) {
+    const response: Response = await fetch(baseUrl + "/items?sort=title&limit=2&cursor=" + encodeURIComponent(next));
+    rest.push(...ids(await response.json()));
+    next = response.headers.get("x-next-cursor");
+  }
+  const all = ids((await listItems("?sort=title")).body);
+  assert.deepEqual([...firstPage, ...rest], all.filter(id => all.indexOf(id) >= 2 || firstPage.includes(id)));
+  assert.equal(new Set([...firstPage, ...rest]).size, firstPage.length + rest.length);
+  assert.ok(rest.includes(late.id));
+});
+
+test("pagination validates limit and uses 20 when only a cursor is given", async () => {
+  for (let i = 0; i < 45; i += 1) {
+    await writeItem("/items", "POST", { title: `Item ${i}` });
+  }
+  const first = await fetch(baseUrl + "/items?limit=5");
+  assert.equal((await first.json()).length, 5);
+  const second = await fetch(baseUrl + "/items?cursor=" + encodeURIComponent(first.headers.get("x-next-cursor")!));
+  const secondPage = await second.json();
+  assert.equal(secondPage.length, 20);
+  assert.equal(secondPage[0].id, 6);
+  assert.deepEqual(ids((await listItems("")).body).length, 45);
+  assert.equal((await listItems("")).status, 200);
+  const unpaginated = await fetch(baseUrl + "/items");
+  assert.equal(unpaginated.headers.get("link"), null);
+  assert.equal(unpaginated.headers.get("x-next-cursor"), null);
+  for (const query of ["?limit=0", "?limit=101", "?limit=-1", "?limit=2.5", "?limit=", "?limit=abc", "?limit=1&limit=2"]) {
+    const response = await fetch(baseUrl + "/items" + query);
+    assert.equal(response.status, 400, query);
+    assert.match((await response.json()).error, /limit/, query);
+  }
+});
+
+test("pagination rejects cursors that are reused with other parameters, tampered with, or foreign", async () => {
+  await seedSortItems();
+  await seedFilterItems();
+  const first = await fetch(baseUrl + "/items?sort=title&status=reading&q=a&limit=1");
+  const cursor = first.headers.get("x-next-cursor")!;
+  assert.ok(cursor);
+  for (const query of ["sort=title&status=reading", "sort=title&order=desc&status=reading&q=a",
+    "sort=author&status=reading&q=a", "sort=title&status=unread&q=a", "sort=title&status=reading&q=b",
+    "status=reading&q=a"]) {
+    const response = await fetch(`${baseUrl}/items?${query}&limit=1&cursor=${encodeURIComponent(cursor)}`);
+    assert.equal(response.status, 400, query);
+    assert.deepEqual(await response.json(), { error: "cursor was issued for a different sort or filter" }, query);
+  }
+  const [payload, tag] = cursor.split(".");
+  const edited = Buffer.from(payload, "base64url").toString().replace(/"id":\d+/, '"id":999');
+  const foreign = (await import("node:crypto")).createHmac("sha256", "another secret").update(payload).digest("base64url");
+  for (const bad of [`${Buffer.from(edited).toString("base64url")}.${tag}`, `${payload}.${foreign}`, payload,
+    `${payload}.${tag}.x`, cursor.slice(0, -2), "garbage", "", `${payload}.`]) {
+    const response = await fetch(`${baseUrl}/items?sort=title&status=reading&q=a&cursor=${encodeURIComponent(bad)}`);
+    assert.equal(response.status, 400, bad);
+    assert.deepEqual(await response.json(), { error: "cursor is not a valid cursor from this API" }, bad);
+  }
+  const repeated = await fetch(`${baseUrl}/items?cursor=${encodeURIComponent(cursor)}&cursor=${encodeURIComponent(cursor)}`);
+  assert.equal(repeated.status, 400);
+  // A cursor from another server instance with a different secret is foreign.
+  const other = createApp(database).listen(0, "127.0.0.1");
+  await new Promise<void>(resolve => other.once("listening", resolve));
+  const otherUrl = `http://127.0.0.1:${(other.address() as AddressInfo).port}`;
+  const response = await fetch(`${otherUrl}/items?sort=title&status=reading&q=a&cursor=${encodeURIComponent(cursor)}`);
+  assert.equal(response.status, 400);
+  await new Promise<void>((resolve, reject) => other.close(error => (error ? reject(error) : resolve())));
+});
+
+test("a configured cursor secret keeps cursors valid across app instances", async () => {
+  const servers = [createApp(database, { cursorSecret: "shared" }), createApp(database, { cursorSecret: "shared" })]
+    .map(app => app.listen(0, "127.0.0.1"));
+  await Promise.all(servers.map(server => new Promise<void>(resolve => server.once("listening", resolve))));
+  const [a, b] = servers.map(server => `http://127.0.0.1:${(server.address() as AddressInfo).port}`);
+  await seedSortItems();
+  const first = await fetch(`${a}/items?sort=author&limit=2`);
+  const second = await fetch(`${b}/items?sort=author&limit=2&cursor=${encodeURIComponent(first.headers.get("x-next-cursor")!)}`);
+  assert.equal(second.status, 200);
+  assert.deepEqual([...ids(await first.json()), ...ids(await second.json())], ids((await listItems("?sort=author")).body));
+  await Promise.all(servers.map(server => new Promise<void>((resolve, reject) => server.close(error => (error ? reject(error) : resolve())))));
+});
