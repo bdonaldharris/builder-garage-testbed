@@ -16,6 +16,6 @@ project:
       registry_authorities:
         - bdonaldharris
     - registry_issue: 12
-      state: active
+      state: completed
       registry_authorities:
         - bdonaldharris
