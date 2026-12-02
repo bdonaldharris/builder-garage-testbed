@@ -186,7 +186,7 @@ test("invalid list filters return a JSON client error", async () => {
   }
 });
 
-const csvHeader = "id,title,author,url,status,created_at\r\n";
+const csvHeader = "id,title,author,url,status,created_at,tags\r\n";
 
 async function exportItems(query: string) {
   const response = await fetch(baseUrl + "/items/export.csv" + query);
@@ -215,11 +215,11 @@ test("CSV export lists items in id order with RFC 4180 escaping and empty nulls"
   const { response, text } = await exportItems("");
   assertCsvResponse(response);
   assert.equal(text, csvHeader +
-    `${plain.id},Kindred,,,reading,${plain.created_at}\r\n` +
-    `${tricky.id},"Comma, ""Quote""\nand\r\nbreaks","Le Guin, Ursula","https://example.com/a?b=1,2",unread,${tricky.created_at}\r\n`);
+    `${plain.id},Kindred,,,reading,${plain.created_at},\r\n` +
+    `${tricky.id},"Comma, ""Quote""\nand\r\nbreaks","Le Guin, Ursula","https://example.com/a?b=1,2",unread,${tricky.created_at},\r\n`);
   // Formula-like values are exported as stored.
   const formula = await (await writeItem("/items", "POST", { title: "=1+1", author: "@handle" })).json();
-  assert.ok((await exportItems("")).text.endsWith(`${formula.id},=1+1,@handle,,unread,${formula.created_at}\r\n`));
+  assert.ok((await exportItems("")).text.endsWith(`${formula.id},=1+1,@handle,,unread,${formula.created_at},\r\n`));
 });
 
 test("CSV export applies the list filters and matches the list for the same query", async () => {
@@ -442,4 +442,103 @@ test("a configured cursor secret keeps cursors valid across app instances", asyn
   assert.equal(second.status, 200);
   assert.deepEqual([...ids(await first.json()), ...ids(await second.json())], ids((await listItems("?sort=author")).body));
   await Promise.all(servers.map(server => new Promise<void>((resolve, reject) => server.close(error => (error ? reject(error) : resolve())))));
+});
+
+test("tags are normalized, deduplicated, sorted, replaced as a set, and returned on every item", async () => {
+  const created = await writeItem("/items", "POST", { title: "Dune", tags: [" Sci-Fi ", "classic", "SCI-FI", "a1"] });
+  assert.equal(created.status, 201);
+  const item = await created.json();
+  assert.deepEqual(item.tags, ["a1", "classic", "sci-fi"]);
+  const plain = await (await writeItem("/items", "POST", { title: "Kindred" })).json();
+  assert.deepEqual(plain.tags, []);
+  const path = "/items/" + item.id;
+  // Omitting tags keeps them; replacing swaps the whole set; [] clears it.
+  assert.deepEqual((await (await writeItem(path, "PATCH", { status: "finished" })).json()).tags, ["a1", "classic", "sci-fi"]);
+  const replaced = await (await writeItem(path, "PATCH", { tags: ["space"] })).json();
+  assert.deepEqual(replaced, { ...item, status: "finished", tags: ["space"] });
+  assert.deepEqual((await listItems("")).body, [{ ...item, status: "finished", tags: ["space"] }, plain]);
+  assert.deepEqual((await (await writeItem(path, "PATCH", { tags: [] })).json()).tags, []);
+  assert.equal((await writeItem("/items/999", "PATCH", { tags: ["x"] })).status, 404);
+  const ten = Array.from({ length: 10 }, (_, i) => `t${i}`);
+  assert.deepEqual((await (await writeItem(path, "PATCH", { tags: [...ten, "T0"] })).json()).tags, [...ten].sort());
+});
+
+test("invalid tags return a JSON client error and change nothing", async () => {
+  const item = await (await writeItem("/items", "POST", { title: "Dune", tags: ["keep"] })).json();
+  const invalid = [{ tags: "sci-fi" }, { tags: [1] }, { tags: [""] }, { tags: ["  "] }, { tags: ["has space"] },
+    { tags: ["under_score"] }, { tags: ["é"] }, { tags: ["x".repeat(31)] }, { tags: null },
+    { tags: Array.from({ length: 11 }, (_, i) => `t${i}`) }];
+  for (const body of invalid) {
+    for (const response of [await writeItem("/items", "POST", { title: "Bad", ...body }),
+      await writeItem("/items/" + item.id, "PATCH", { status: "reading", ...body })]) {
+      assert.equal(response.status, 400, JSON.stringify(body));
+      assert.ok((await response.json()).error, JSON.stringify(body));
+    }
+  }
+  assert.deepEqual((await listItems("")).body, [item]);
+});
+
+async function seedTagItems() {
+  const items = [];
+  for (const body of [
+    { title: "banana", author: "Zed", tags: ["fruit", "yellow", "long"] },
+    { title: "Apple", tags: ["fruit", "red"] },
+    { title: "cherry", author: "amy", tags: ["red"] },
+    { title: "apple", author: "Bob", tags: ["fruit"] },
+    { title: "kale", tags: [] },
+  ]) {
+    items.push(await (await writeItem("/items", "POST", body)).json());
+  }
+  return items;
+}
+
+test("the tag filter combines with filters and sorting without duplicates", async () => {
+  const [banana, apple, cherry, apple2] = await seedTagItems();
+  assert.deepEqual(ids((await listItems("?tag=fruit")).body), ids([banana, apple, apple2]));
+  assert.deepEqual(ids((await listItems("?tag=%20FRUIT%20")).body), ids([banana, apple, apple2]));
+  assert.deepEqual(ids((await listItems("?tag=fruit&sort=title&order=desc")).body), ids([banana, apple2, apple]));
+  assert.deepEqual(ids((await listItems("?tag=red&sort=author")).body), ids([cherry, apple]));
+  assert.deepEqual(ids((await listItems("?tag=fruit&q=app")).body), ids([apple, apple2]));
+  assert.deepEqual((await listItems("?tag=none")).body, []);
+  const listed = (await listItems("?tag=fruit&sort=title")).body;
+  assert.equal(new Set(ids(listed)).size, listed.length);
+  for (const query of ["?tag=", "?tag=has%20space", "?tag=a&tag=b", "?tag=" + "x".repeat(31)]) {
+    for (const path of ["/items", "/items/export.csv"]) {
+      const response = await fetch(baseUrl + path + query);
+      assert.equal(response.status, 400, path + query);
+      assert.match((await response.json()).error, /tag/, path + query);
+    }
+  }
+});
+
+test("pagination works across a tag filter and binds cursors to the tag", async () => {
+  await seedTagItems();
+  for (const query of ["tag=fruit", "tag=fruit&sort=title", "tag=red&sort=author&order=desc", "tag=fruit&q=a"]) {
+    const expected = ids((await listItems("?" + query)).body);
+    for (const limit of [1, 2]) {
+      assert.deepEqual((await traverse(query, limit)).seen, expected, `${query} limit=${limit}`);
+    }
+  }
+  const first = await fetch(baseUrl + "/items?tag=fruit&limit=1");
+  const cursor = encodeURIComponent(first.headers.get("x-next-cursor")!);
+  const untagged = await fetch(baseUrl + "/items?limit=1");
+  const untaggedCursor = encodeURIComponent(untagged.headers.get("x-next-cursor")!);
+  for (const url of [`/items?tag=red&limit=1&cursor=${cursor}`, `/items?limit=1&cursor=${cursor}`,
+    `/items?tag=fruit&limit=1&cursor=${untaggedCursor}`]) {
+    const response = await fetch(baseUrl + url);
+    assert.equal(response.status, 400, url);
+    assert.deepEqual(await response.json(), { error: "cursor was issued for a different sort or filter" }, url);
+  }
+  assert.equal((await fetch(baseUrl + `/items?tag=FRUIT&limit=1&cursor=${cursor}`)).status, 200);
+});
+
+test("the CSV export filters by tag and lists sorted tags joined by semicolons", async () => {
+  const [banana, apple, , , kale] = await seedTagItems();
+  const { response, text } = await exportItems("?tag=fruit&sort=title");
+  assertCsvResponse(response);
+  const rows = text.split("\r\n").slice(1, -1);
+  assert.deepEqual(rows.map(row => row.split(",")[0]).map(Number), ids((await listItems("?tag=fruit&sort=title")).body));
+  assert.ok(rows.some(row => row === `${banana.id},banana,Zed,,unread,${banana.created_at},fruit;long;yellow`));
+  assert.ok(rows.some(row => row === `${apple.id},Apple,,,unread,${apple.created_at},fruit;red`));
+  assert.ok((await exportItems("")).text.includes(`${kale.id},kale,,,unread,${kale.created_at},\r\n`));
 });
