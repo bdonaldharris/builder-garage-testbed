@@ -21,9 +21,34 @@ function metadataError(body: Record<string, unknown>): string | undefined {
   }
 }
 
-type ItemFilter = { error: string } | { where: string; values: string[] };
+type ItemFilter = { error: string } | { where: string; values: string[]; orderBy: string };
 
-// The list and export endpoints share these filters, so they validate and match identically.
+// Each sort field's SQL key. Only these fixed expressions enter SQL; ties fall back to id.
+// Text compares ASCII case-insensitively, missing authors always sort last, and
+// status follows the reading workflow rather than the alphabet.
+const sortKeys: Record<string, (direction: string) => string> = {
+  title: direction => `title COLLATE NOCASE ${direction}`,
+  author: direction => `author IS NULL, author COLLATE NOCASE ${direction}`,
+  status: direction => `CASE status WHEN 'unread' THEN 0 WHEN 'reading' THEN 1 ELSE 2 END ${direction}`,
+  created_at: direction => `created_at ${direction}`,
+};
+
+function itemOrder(sort: unknown, order: unknown): { error: string } | { orderBy: string } {
+  if (sort === undefined) {
+    return order === undefined ? { orderBy: "id" } : { error: "order is only valid with sort" };
+  }
+  if (typeof sort !== "string" || !Object.hasOwn(sortKeys, sort)) {
+    return { error: "sort must be a single value: title, author, status, or created_at" };
+  }
+  if (order !== undefined && order !== "asc" && order !== "desc") {
+    return { error: "order must be a single value: asc or desc" };
+  }
+  const direction = order === "desc" ? "DESC" : "ASC";
+  return { orderBy: `${sortKeys[sort](direction)}, id ${direction}` };
+}
+
+// The list and export endpoints share these filters and this order, so they validate,
+// match, and sort identically.
 function itemFilter(query: Record<string, unknown>): ItemFilter {
   const { q, status } = query;
   const conditions: string[] = [];
@@ -45,7 +70,11 @@ function itemFilter(query: Record<string, unknown>): ItemFilter {
     conditions.push("(title LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\')");
     values.push(pattern, pattern);
   }
-  return { where: conditions.length ? ` WHERE ${conditions.join(" AND ")}` : "", values };
+  const order = itemOrder(query.sort, query.order);
+  if ("error" in order) {
+    return order;
+  }
+  return { where: conditions.length ? ` WHERE ${conditions.join(" AND ")}` : "", values, orderBy: order.orderBy };
 }
 
 const csvColumns = ["id", "title", "author", "url", "status", "created_at"] as const;
@@ -119,7 +148,7 @@ export function createApp(database: Database.Database) {
       response.status(400).json({ error: filter.error });
       return;
     }
-    response.json(database.prepare(`SELECT ${itemColumns} FROM reading_items${filter.where} ORDER BY id`)
+    response.json(database.prepare(`SELECT ${itemColumns} FROM reading_items${filter.where} ORDER BY ${filter.orderBy}`)
       .all(...filter.values));
   });
 
@@ -129,7 +158,7 @@ export function createApp(database: Database.Database) {
       response.status(400).json({ error: filter.error });
       return;
     }
-    const rows = database.prepare(`SELECT ${csvColumns.join(", ")} FROM reading_items${filter.where} ORDER BY id`)
+    const rows = database.prepare(`SELECT ${csvColumns.join(", ")} FROM reading_items${filter.where} ORDER BY ${filter.orderBy}`)
       .all(...filter.values) as Record<string, unknown>[];
     const lines = [csvColumns.join(","), ...rows.map(row => csvColumns.map(column => csvField(row[column])).join(","))];
     response.set({

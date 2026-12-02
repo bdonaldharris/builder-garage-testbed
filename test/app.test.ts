@@ -172,7 +172,7 @@ test("list filters combine in id order, and unfiltered or unknown-parameter list
   assert.deepEqual(await listItems("?q=octavia&status=unread"), { status: 200, body: [] });
   assert.deepEqual(await listItems("?q=no-such-text"), { status: 200, body: [] });
   assert.deepEqual(await listItems(""), { status: 200, body: items });
-  assert.deepEqual(await listItems("?sort=title&page=2"), { status: 200, body: items });
+  assert.deepEqual(await listItems("?view=compact&page=2"), { status: 200, body: items });
 });
 
 test("invalid list filters return a JSON client error", async () => {
@@ -243,5 +243,70 @@ test("CSV export rejects invalid filters exactly like the list endpoint", async 
     assert.equal(exported.status, 400, query);
     assert.match(exported.headers.get("content-type") ?? "", /^application\/json\b/, query);
     assert.deepEqual(await exported.json(), await listed.json(), query);
+  }
+});
+
+async function seedSortItems() {
+  const items = [];
+  for (const [body, createdAt] of [
+    [{ title: "banana", author: "Zed", status: "finished" }, "2026-01-03 00:00:00"],
+    [{ title: "Apple", status: "reading" }, "2026-01-01 00:00:00"],
+    [{ title: "cherry", author: "amy", status: "unread" }, "2026-01-02 00:00:00"],
+    [{ title: "apple", author: "Bob", status: "reading" }, "2026-01-01 00:00:00"],
+  ] as const) {
+    const item = await (await writeItem("/items", "POST", body)).json();
+    database.prepare("UPDATE reading_items SET created_at = ? WHERE id = ?").run(createdAt, item.id);
+    items.push({ ...item, created_at: createdAt });
+  }
+  return items;
+}
+
+const ids = (items: { id: number }[]) => items.map(item => item.id);
+
+test("list sorts by each field in both directions with id breaking ties", async () => {
+  const [banana, apple, cherry, apple2] = await seedSortItems();
+  const expectations: [string, number[]][] = [
+    ["sort=title", ids([apple, apple2, banana, cherry])],
+    ["sort=title&order=asc", ids([apple, apple2, banana, cherry])],
+    ["sort=title&order=desc", ids([cherry, banana, apple2, apple])],
+    // Missing authors sort last in both directions.
+    ["sort=author", ids([cherry, apple2, banana, apple])],
+    ["sort=author&order=desc", ids([banana, apple2, cherry, apple])],
+    // Workflow order: unread, reading, finished.
+    ["sort=status", ids([cherry, apple, apple2, banana])],
+    ["sort=status&order=desc", ids([banana, apple2, apple, cherry])],
+    ["sort=created_at", ids([apple, apple2, cherry, banana])],
+    ["sort=created_at&order=desc", ids([banana, cherry, apple2, apple])],
+  ];
+  for (const [query, expected] of expectations) {
+    const { status, body } = await listItems("?" + query);
+    assert.equal(status, 200, query);
+    assert.deepEqual(ids(body), expected, query);
+  }
+  assert.deepEqual((await listItems("?sort=title")).body[0], apple);
+});
+
+test("sorting combines with filters, applies to the export, and leaves unsorted output unchanged", async () => {
+  const [banana, apple, cherry, apple2] = await seedSortItems();
+  assert.deepEqual(ids((await listItems("?status=reading&sort=title&order=desc")).body), ids([apple2, apple]));
+  assert.deepEqual(ids((await listItems("?q=b&sort=title")).body), ids([apple2, banana]));
+  assert.deepEqual(ids((await listItems("")).body), ids([banana, apple, cherry, apple2]));
+  for (const query of ["", "?sort=author", "?sort=status&order=desc", "?q=a&sort=created_at&order=desc"]) {
+    const listed = ids((await listItems(query)).body);
+    const { response, text } = await exportItems(query);
+    assertCsvResponse(response);
+    assert.deepEqual(text.split("\r\n").slice(1, -1).map(row => Number(row.split(",")[0])), listed, query);
+  }
+});
+
+test("invalid sorting returns a JSON client error from the list and the export", async () => {
+  for (const query of ["?sort=", "?sort=id", "?sort=Title", "?sort=title&sort=author", "?order=desc",
+    "?sort=title&order=up", "?sort=title&order=asc&order=desc", "?sort=__proto__"]) {
+    for (const path of ["/items", "/items/export.csv"]) {
+      const response = await fetch(baseUrl + path + query);
+      assert.equal(response.status, 400, path + query);
+      assert.match(response.headers.get("content-type") ?? "", /^application\/json\b/, path + query);
+      assert.ok((await response.json()).error, path + query);
+    }
   }
 });
